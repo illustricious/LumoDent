@@ -68,6 +68,74 @@ fn open_workspace(data: PathBuf) -> Result<Workspace, String> {
     Ok(ws)
 }
 
+/// Startup log: LumoDent is a GUI program (no console), so without this a
+/// failure before the window opens leaves no trace at all. Written next to
+/// the data folder as `lumodent.log` (overwritten on each start).
+fn log_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(APP_NAME).join("lumodent.log"))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(std::env::temp_dir().join("lumodent.log"))
+    }
+}
+
+fn log(msg: &str) {
+    use std::io::Write;
+    let Some(path) = log_path() else { return };
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} {msg}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"));
+    }
+}
+
+/// Shows a fatal error where the user can see it.
+fn fatal(msg: &str) {
+    log(&format!("FATAL: {msg}"));
+    #[cfg(windows)]
+    {
+        #[link(name = "user32", kind = "raw-dylib")]
+        extern "system" {
+            fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
+        }
+        let hint = log_path().map(|p| format!("\n\nLog: {}", p.display())).unwrap_or_default();
+        let text: Vec<u16> = format!("{msg}{hint}").encode_utf16().chain(Some(0)).collect();
+        let caption: Vec<u16> = format!("{APP_NAME} could not start").encode_utf16().chain(Some(0)).collect();
+        // MB_ICONERROR
+        unsafe { MessageBoxW(0, text.as_ptr(), caption.as_ptr(), 0x10) };
+    }
+    #[cfg(not(windows))]
+    eprintln!("{msg}");
+}
+
+/// Picks a GPU that can draw to the window, else any adapter left (on
+/// Windows that includes Microsoft's software renderer, WARP), so a PC
+/// with an old or missing graphics driver still opens.
+fn pick_adapter(adapters: &[eframe::wgpu::Adapter], surface: Option<&eframe::wgpu::Surface<'_>>) -> Result<eframe::wgpu::Adapter, String> {
+    use eframe::wgpu::DeviceType;
+    for a in adapters {
+        let i = a.get_info();
+        log(&format!("adapter: {} ({:?}, {:?}, driver {})", i.name, i.backend, i.device_type, i.driver_info));
+    }
+    let usable = |a: &&eframe::wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
+    let rank = |a: &&eframe::wgpu::Adapter| match a.get_info().device_type {
+        DeviceType::DiscreteGpu => 0,
+        DeviceType::IntegratedGpu => 1,
+        DeviceType::VirtualGpu | DeviceType::Other => 2,
+        DeviceType::Cpu => 3,
+    };
+    let chosen = adapters.iter().filter(usable).min_by_key(rank).or_else(|| adapters.first()).cloned();
+    match chosen {
+        Some(a) => {
+            log(&format!("using adapter: {}", a.get_info().name));
+            Ok(a)
+        }
+        None => Err("No graphics adapter found (Direct3D 12 / Vulkan). Update the graphics driver.".into()),
+    }
+}
+
 /// The window icon: the tooth mark on its dark disc (src/logo.rs).
 fn window_icon() -> egui::IconData {
     use lumodent::logo;
@@ -75,8 +143,39 @@ fn window_icon() -> egui::IconData {
     egui::IconData { rgba: logo::render(N, true, logo::TOP, logo::BOTTOM), width: N as u32, height: N as u32 }
 }
 
-fn main() -> eframe::Result {
-    let workspace = data_dir().and_then(open_workspace);
+fn main() {
+    if let Some(p) = log_path() {
+        let _ = std::fs::remove_file(p);
+    }
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        log(&format!("panic: {info}\n{bt}"));
+        fatal(&format!("LumoDent crashed: {info}"));
+    }));
+    log(&format!("{APP_NAME} {} starting ({} {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH));
+    if let Err(e) = run() {
+        fatal(&format!("{e}"));
+        std::process::exit(1);
+    }
+    log("exited normally");
+}
+
+fn run() -> eframe::Result {
+    let workspace = data_dir().and_then(|d| {
+        log(&format!("data folder: {}", d.display()));
+        open_workspace(d)
+    });
+    match &workspace {
+        Ok(w) => log(&format!("workspace open; NanoPix data: {:?}", w.legacy)),
+        Err(e) => log(&format!("workspace error: {e}")),
+    }
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default().with_surface_config(eframe::egui_wgpu::SurfaceConfig {
+        present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
+        desired_maximum_frame_latency: Some(1),
+    });
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
+        setup.native_adapter_selector = Some(std::sync::Arc::new(pick_adapter));
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)
@@ -92,16 +191,14 @@ fn main() -> eframe::Result {
         // app draws on the same thread as the move loop, and blocking in a
         // vsync present made dragging stutter on high-refresh screens. The UI
         // only redraws on input, so this does not spin the GPU when idle.
-        wgpu_options: eframe::egui_wgpu::WgpuConfiguration::default().with_surface_config(eframe::egui_wgpu::SurfaceConfig {
-            present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
-            desired_maximum_frame_latency: Some(1),
-        }),
+        wgpu_options,
         ..Default::default()
     };
     eframe::run_native(
         APP_NAME,
         options,
         Box::new(move |cc| {
+            log("window created");
             let workspace = workspace.map_err(|e| format!("Cannot open the data folder: {e}"));
             let light = workspace.as_ref().is_ok_and(|w| ui::saved_light(&w.data));
             ui::theme::set_light(&cc.egui_ctx, light);
