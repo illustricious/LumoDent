@@ -91,6 +91,11 @@ fn log(msg: &str) {
     }
 }
 
+/// Holds the adapter being tried until the window exists.
+fn trial_path() -> Option<PathBuf> {
+    log_path().map(|p| p.with_file_name("gpu-trial.txt"))
+}
+
 /// Shows a fatal error where the user can see it.
 fn fatal(msg: &str) {
     log(&format!("FATAL: {msg}"));
@@ -119,17 +124,34 @@ fn pick_adapter(adapters: &[eframe::wgpu::Adapter], surface: Option<&eframe::wgp
         let i = a.get_info();
         log(&format!("adapter: {} ({:?}, {:?}, driver {})", i.name, i.backend, i.device_type, i.driver_info));
     }
+    let key = |a: &eframe::wgpu::Adapter| {
+        let i = a.get_info();
+        format!("{:?} {}", i.backend, i.name)
+    };
+    // An adapter the previous start chose but never got a window from
+    // crashed the process (a driver fault); skip it while others exist.
+    let crashed = trial_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| s.trim().to_string());
+    if let Some(c) = &crashed {
+        log(&format!("previous start crashed with adapter: {c}"));
+    }
     let usable = |a: &&eframe::wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
-    let rank = |a: &&eframe::wgpu::Adapter| match a.get_info().device_type {
-        DeviceType::DiscreteGpu => 0,
-        DeviceType::IntegratedGpu => 1,
-        DeviceType::VirtualGpu | DeviceType::Other => 2,
-        DeviceType::Cpu => 3,
+    let rank = |a: &&eframe::wgpu::Adapter| {
+        let i = a.get_info();
+        let kind = match i.device_type {
+            DeviceType::DiscreteGpu => 0,
+            DeviceType::IntegratedGpu => 1,
+            DeviceType::VirtualGpu | DeviceType::Other => 2,
+            DeviceType::Cpu => 3,
+        };
+        (crashed.as_deref() == Some(key(a).as_str()), kind, i.backend != eframe::wgpu::Backend::Dx12)
     };
     let chosen = adapters.iter().filter(usable).min_by_key(rank).or_else(|| adapters.first()).cloned();
     match chosen {
         Some(a) => {
             log(&format!("using adapter: {}", a.get_info().name));
+            if let Some(p) = trial_path() {
+                let _ = std::fs::write(p, key(&a));
+            }
             Ok(a)
         }
         None => Err("No graphics adapter found (Direct3D 12 / Vulkan). Update the graphics driver.".into()),
@@ -174,6 +196,14 @@ fn run() -> eframe::Result {
         desired_maximum_frame_latency: Some(1),
     });
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
+        // Vulkan drivers on some Windows PCs crash inside the driver (seen:
+        // Intel igvk64.dll next to an AMD card), which no error handling
+        // can catch. Direct3D 12 and OpenGL cover every Windows GPU, so
+        // Vulkan is left out there unless WGPU_BACKEND asks for it.
+        #[cfg(windows)]
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::GL;
+        }
         setup.native_adapter_selector = Some(std::sync::Arc::new(pick_adapter));
     }
     let options = eframe::NativeOptions {
@@ -199,6 +229,9 @@ fn run() -> eframe::Result {
         options,
         Box::new(move |cc| {
             log("window created");
+            if let Some(p) = trial_path() {
+                let _ = std::fs::remove_file(p);
+            }
             let workspace = workspace.map_err(|e| format!("Cannot open the data folder: {e}"));
             let light = workspace.as_ref().is_ok_and(|w| ui::saved_light(&w.data));
             ui::theme::set_light(&cc.egui_ctx, light);
