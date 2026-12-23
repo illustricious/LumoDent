@@ -15,6 +15,10 @@ pub const PRODUCT_IDS: [u16; 5] = [0x0042, 0x0043, 0x0044, 0x0045, 0x0046];
 /// An FX2 chip that has not received its firmware yet.
 pub const UNPROGRAMMED_FX2: u16 = 0x8613;
 
+/// Trigger level above the dark baseline that sensor_io starts with
+/// (`param_1[0x12] = 0x14`); NanoPix never changes it.
+pub const DEFAULT_THRESHOLD: i32 = 20;
+
 /// Vendor request codes used by sensor_io.dll.
 pub mod req {
     /// IN, 20 bytes: product, width, height, serial.
@@ -118,6 +122,8 @@ pub struct Sensor<T: Transport> {
     pub threshold: i32,
     pub armed: bool,
     pub last_error: Option<SensorError>,
+    /// Quiet polls left before an older sensor is reset again.
+    idle: u8,
 }
 
 fn cstr(b: &[u8]) -> String {
@@ -191,6 +197,7 @@ impl<T: Transport> Sensor<T> {
             threshold: 0,
             armed: false,
             last_error: None,
+            idle: 10,
         };
         s.read_info()?;
         s.reset();
@@ -345,7 +352,14 @@ impl<T: Transport> Sensor<T> {
             }
         }
         if self.generation == 2 {
-            let Some((level, bright)) = self.measure_gen2(false) else { return false };
+            let Some((level, bright)) = self.measure_gen2(false) else {
+                // The DLL power-cycles a sensor whose line read failed.
+                self.command(req::POWER_OFF, &[0]);
+                self.command(req::POWER_ON, &[0]);
+                self.measure_gen2(true);
+                self.last_error = Some(SensorError::BulkFailed);
+                return false;
+            };
             if bright > 100 {
                 self.reset();
                 return false;
@@ -359,7 +373,18 @@ impl<T: Transport> Sensor<T> {
         }
         let Some(level) = self.measure_gen1(1) else { return false };
         self.level = level;
-        level > self.threshold + self.baseline
+        if level > self.threshold + self.baseline {
+            return true;
+        }
+        // Dark current builds up on an idle sensor: the DLL resets it every
+        // tenth quiet poll, and at once when the level creeps up.
+        if level > self.baseline + 5 || self.idle == 0 {
+            self.idle = 10;
+            self.reset();
+        } else {
+            self.idle -= 1;
+        }
+        false
     }
 
     /// Bytes Sensor_LoadRawImage writes (16-bit samples, or half with 2×2 binning).
@@ -652,6 +677,15 @@ mod tests {
     }
 
     #[test]
+    fn dose_steps_and_average() {
+        use Dose::*;
+        let steps = [0, 200, 201, 15000, 15001, 20000, 20001].map(Dose::of);
+        assert_eq!(steps, [Under, Under, Optimal, Optimal, Over, Over, ExtremelyOver]);
+        let raw: Vec<u8> = [100u16, 300, 500, 700].iter().flat_map(|v| v.to_be_bytes()).collect();
+        assert_eq!(frame_to_image(&raw, 2, 2, None, None).average, 400);
+    }
+
+    #[test]
     fn gen2_pixel_decoding() {
         // b0 = 0x7f, b1 = 0xfe gives the darkest value, b0 = 0 the brightest.
         assert_eq!(gen2_pixel(0x7f, 0xfe), 0);
@@ -693,27 +727,68 @@ mod tests {
     }
 }
 
+/// How NanoPix rates a shot by the average sample of the corrected frame
+/// (FUN_0059b490). With 14-bit data (at most 16383) the last step cannot
+/// be reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dose {
+    Under,
+    Optimal,
+    Over,
+    ExtremelyOver,
+}
+
+impl Dose {
+    pub fn of(average: u32) -> Self {
+        match average {
+            0..=200 => Dose::Under,
+            201..=15000 => Dose::Optimal,
+            15001..=20000 => Dose::Over,
+            _ => Dose::ExtremelyOver,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Dose::Under => "Under exposed",
+            Dose::Optimal => "Optimal",
+            Dose::Over => "Over exposed",
+            Dose::ExtremelyOver => "Extremely over exposed",
+        }
+    }
+}
+
+/// What [`frame_to_image`] made of a frame.
+pub struct Developed {
+    pub image: crate::image::Image,
+    /// Why the calibration could not be applied, if it could not.
+    pub failed: Option<crate::hdr::CorrectError>,
+    /// Mean sample after correction, what [`Dose`] rates.
+    pub average: u32,
+}
+
+/// Image Preference, Smart Contrast level and whether it is NanoPix-E's chain.
+pub type Filter = Option<(crate::postprocess::Preference, u8, bool)>;
+
 /// Turns a frame from [`Sensor::load_raw_image`] (big-endian 16-bit) into a
 /// displayable radiograph. With the sensor's calibration files in
 /// `calibration` (`<serial>_Offset Image0`, ... as NanoPix ships them) the
-/// HDR correction runs first. Higher counts mean more dose, so they are shown
+/// correction runs first, the HDR one when the sensor is in HDR mode. Higher counts mean more dose, so they are shown
 /// dark; the window spans the 0.5th to 99.5th percentile.
-pub fn frame_to_image(raw: &[u8], width: usize, height: usize, calibration: Option<(&std::path::Path, &str)>) -> crate::image::Image {
+pub fn frame_to_image(raw: &[u8], width: usize, height: usize, calibration: Option<(&std::path::Path, &str, bool)>, filter: Filter) -> Developed {
     let mut px: Vec<u16> = raw.chunks_exact(2).take(width * height).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
     px.resize(width * height, 0);
-    if let Some((dir, serial)) = calibration {
-        let _ = crate::hdr::correct_image(&mut px, width, height, dir, serial, true);
-    }
+    let failed = calibration.and_then(|(dir, serial, hdr)| crate::hdr::correct_image(&mut px, width, height, dir, serial, hdr).err());
+    let average = (px.iter().map(|&v| v as u64).sum::<u64>() / px.len().max(1) as u64) as u32;
     let mut sorted = px.clone();
     sorted.sort_unstable();
     let at = |q: f64| sorted.get(((sorted.len().max(1) - 1) as f64 * q) as usize).copied().unwrap_or(0) as f64;
     let (lo, hi) = (at(0.005), at(0.995).max(at(0.005) + 1.0));
-    let pixels = px
-        .iter()
-        .map(|&v| {
-            let n = ((v as f64 - lo) / (hi - lo)).clamp(0.0, 1.0);
-            ((255.0 - n * 255.0).round() as u32) * 0x010101
-        })
-        .collect();
-    crate::image::Image { width, height, pixels }
+    // Radiograph polarity: dose dark.
+    let mut shown: Vec<u16> = px.iter().map(|&v| (65535.0 - ((v as f64 - lo) / (hi - lo)).clamp(0.0, 1.0) * 65535.0) as u16).collect();
+    if let Some((preference, level, e_series)) = filter {
+        crate::postprocess::apply(&mut shown, width, height, preference, level, e_series);
+    }
+    let pixels = shown.iter().map(|&v| (v as u32 * 255 + 32767) / 65535 * 0x010101).collect();
+    Developed { image: crate::image::Image { width, height, pixels }, failed, average }
 }

@@ -488,6 +488,7 @@ fn viewer_tools_grid_layout_memo_and_generator() {
     // Generator choices on the Acquisition screen are saved at once.
     click(&mut h, "Acquisition");
     assert_eq!(h.state().screen, Screen::Acquisition);
+    click(&mut h, "X-RAY TRIGGER SETTING");
     click(&mut h, "AC");
     click(&mut h, "80");
     let saved = lumodent::settings::Settings::load(&env.dir.join("data").join("settings.txt"));
@@ -520,11 +521,24 @@ fn simulator_capture_saves_an_image() {
         h.run();
         h.render().unwrap().save(std::path::Path::new(&dir).join("16-acquisition-simulator.png")).unwrap();
     }
+    click(&mut h, "36");
+    click(&mut h, "11");
+    assert_eq!(h.state().teeth.next(), Some(36));
+    click(&mut h, "Capture");
+    assert!(h.state().capture.armed);
     click(&mut h, "Simulate Exposure");
     wait(&mut h, &|a| a.capture.captured == 1);
+    assert_eq!(h.state().teeth.next(), Some(11));
+    // Single mode: one press, one image.
+    assert!(!h.state().capture.armed);
     let patient = h.state().patients.selected_patient().cloned().unwrap();
     let studies = h.state().ws.studies(&patient).unwrap();
     assert_eq!(studies.len(), 1);
+    assert_eq!(studies[0].description, "Tooth 36");
+    let (tooth, average) = h.state().capture.dose.unwrap();
+    assert_eq!(tooth, Some(36));
+    assert!(h.query_by_label(&format!("Average value: {average}")).is_some());
+    assert!(h.query_by_label("Optimal").is_some(), "average {average}");
     let image = h.state().ws.load_image(&studies[0]).unwrap();
     assert_eq!((image.width, image.height), (1200, 1600));
     // Open field is shown dark, the teeth light.

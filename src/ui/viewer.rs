@@ -338,7 +338,10 @@ impl App {
                                     let thumb = self.thumb(&ctx, i);
                                     let s = &self.viewer.studies[i];
                                     let when = s.datetime.get(5..16).unwrap_or(&s.datetime).to_string();
-                                    let label = format!("{}.  {when}", i + 1);
+                                    let label = match s.description.strip_prefix("Tooth ") {
+                                        Some(tooth) => format!("{}.  {} {tooth}  {when}", i + 1, t("Tooth")),
+                                        None => format!("{}.  {when}", i + 1),
+                                    };
                                     let selected = self.viewer.current == Some(i);
                                     if list_row(ui, &label, &[(1.0, &label)], 64.0, selected, false, thumb, vec2(64.0, 48.0)).clicked() {
                                         chosen = Some(i);

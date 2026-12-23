@@ -9,6 +9,7 @@ mod burn;
 mod patient;
 mod report;
 mod settings;
+mod teeth;
 pub mod theme;
 mod viewer;
 #[cfg(test)]
@@ -133,6 +134,7 @@ pub struct App {
     pub hooks: Hooks,
     left_width: f32,
     pub(crate) capture: acquisition::Capture,
+    pub(crate) teeth: teeth::Teeth,
 }
 
 impl App {
@@ -156,6 +158,7 @@ impl App {
             hooks,
             left_width: 180.0,
             capture: Default::default(),
+            teeth: Default::default(),
         };
         let loaded = app.refresh_patients();
         app.check(loaded);
@@ -224,6 +227,8 @@ impl App {
                     return;
                 };
                 self.acquisition_patient = Some(patient);
+                self.teeth.images = None;
+                self.capture.dose = None;
                 self.screen = Screen::Acquisition;
             }
             Screen::Viewer | Screen::Report => {

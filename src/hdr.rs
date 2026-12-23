@@ -17,6 +17,53 @@ pub fn calibration_path(dir: &Path, serial: &str, name: &str) -> PathBuf {
     dir.join(format!("{serial}_{name}"))
 }
 
+/// Whether `dir` holds what [`correct_image`] needs for this sensor.
+pub fn has_calibration(dir: &Path, serial: &str, hdr: bool) -> bool {
+    let images: &[&str] = if hdr {
+        &["Offset Image0", "Offset Image1", "Gain Image0", "Gain Image1"]
+    } else {
+        &["Offset Image", "Gain Image"]
+    };
+    !serial.is_empty() && images.iter().chain(&["Pixel Map"]).all(|n| calibration_path(dir, serial, n).is_file())
+}
+
+/// Where a NanoPix installation or a copy next to the program may keep its
+/// `calibration13` folder. `own` (the data folder's copy) is tried first.
+pub fn calibration_candidates(own: &Path) -> Vec<PathBuf> {
+    let mut out = vec![own.to_path_buf()];
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        out.push(dir.join("calibration13"));
+        out.push(dir.join("calibration"));
+    }
+    let roots = ["ProgramFiles(x86)", "ProgramFiles", "SystemDrive"].iter().filter_map(std::env::var_os);
+    for root in roots {
+        let mut root = PathBuf::from(root);
+        // "C:" alone means the current directory of that drive.
+        root.push(std::path::MAIN_SEPARATOR_STR);
+        out.push(root.join("calibration13"));
+        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            out.push(entry.path().join("calibration13"));
+        }
+    }
+    out
+}
+
+/// Copies this sensor's calibration files, so they outlive the NanoPix
+/// installation or the disc they came from.
+pub fn copy_calibration(from: &Path, to: &Path, serial: &str) -> std::io::Result<usize> {
+    std::fs::create_dir_all(to)?;
+    let prefix = format!("{serial}_");
+    let mut copied = 0;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
 /// A raw calibration image: width × height big-endian 16-bit values. The
 /// reference ignores a file of the wrong size (it skips that correction).
 pub fn parse_image_file(bytes: &[u8], width: usize, height: usize) -> Option<Vec<u16>> {
@@ -596,6 +643,23 @@ pub fn correct_image(image: &mut [u16], width: usize, height: usize, dir: &Path,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_and_copies_one_sensors_calibration() {
+        let root = std::env::temp_dir().join(format!("lumodent-cal-{}", std::process::id()));
+        let (from, to) = (root.join("calibration13"), root.join("copy"));
+        std::fs::create_dir_all(&from).unwrap();
+        for name in ["Offset Image0", "Offset Image1", "Gain Image0", "Gain Image1", "Pixel Map"] {
+            std::fs::write(calibration_path(&from, "12090806", name), b"x").unwrap();
+        }
+        std::fs::write(from.join("999_Pixel Map"), b"x").unwrap();
+        assert!(has_calibration(&from, "12090806", true));
+        assert!(!has_calibration(&from, "12090806", false), "no single-channel files");
+        assert!(!has_calibration(&from, "555", true));
+        assert_eq!(copy_calibration(&from, &to, "12090806").unwrap(), 5);
+        assert!(has_calibration(&to, "12090806", true));
+        let _ = std::fs::remove_dir_all(&root); // Windows may still hold a file.
+    }
 
     #[test]
     fn offset_and_gain_follow_scilib() {

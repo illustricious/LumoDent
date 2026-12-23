@@ -16,6 +16,7 @@ pub mod logo;
 pub mod nanopix;
 pub mod patients;
 pub mod pdf;
+pub mod postprocess;
 pub mod processing;
 pub mod reports;
 pub mod sensor;

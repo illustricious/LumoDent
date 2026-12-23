@@ -509,3 +509,45 @@ Status:
   - The AED from the DC/AC, kV and mA radios is sent on connect, and shown as "Exposure trigger: N µGy".
   - Changing a radio reconnects the session so the new values are sent.
 - Open questions for a real sensor: whether a FIFO bit mode is needed (FT_SetBitMode), the 0xAB67 layout, whether an expected packet count is sent, the pixel orientation, threshold direction, calibration (gain/defect files) and Replenish for lost packets.
+
+## 0.7.8 — pilihan gigi dan log sensor
+
+- Layar Akuisisi punya peta gigi FDI (dewasa 11–48, anak 51–85), `src/ui/teeth.rs`. Gigi difoto sesuai urutan dipilih; gambar menyimpan `description` = `Tooth NN` dan Penampil menampilkan nomornya. Klik gigi yang sudah hijau untuk foto ulang.
+- `sensor.log` di folder data mencatat koneksi, status, level gelap/terang NanoPix-E, frame dan kegagalan.
+- Laporan uji 2026-12-22: sensor terbaca di komputer uji, tapi belum bisa mengambil gambar. Penyebab belum diketahui; butuh `sensor.log` dari komputer itu.
+
+## 0.7.9 — layar Akuisisi mengikuti susunan NanoPix
+
+- Dipetakan statis dari NanoPix.exe (panel 0x580ff0 dan 0x5911e0, tabel teks 0x4affd0): pilihan studi IO Sensor/Import, Adult/Child, Single/Continuous, posisi R18–L28, RB1–LB8, R48–L38, tombol Capture dan status "Waiting for exposure...".
+- Belum diamati saat berjalan: NanoPix asli di PC dev ini berhenti di dialog REGISTER PRODUCT. Ukuran dan posisi panel adalah perkiraan.
+- Sensor tetap memicu sendiri saat ada paparan; gambar disimpan walau Capture belum ditekan.
+- Belum ditiru: Image Preference (Endodontic/Periodontic/Restorative), Smart Contrast, colorize dan brightness/contrast di layar Akuisisi.
+
+## 0.8.0: urutan scan mengikuti asli, kalibrasi otomatis, Image Preference
+
+Dipetakan statis (Ghidra) dari NanoPix.exe FUN_004f6490, sensor_io.dll (GetXrayState, OpenDevice) dan IOSensorAcquisition.dll. Belum pernah dicoba dengan sensor asli.
+
+Perbedaan yang diperbaiki:
+- Setelah X-ray terdeteksi, asli menunggu 500 ms sebelum membaca frame. LumoDent dulu langsung membaca.
+- Ambang trigger 20 (bawaan sensor_io), bukan 50.
+- Sensor gen1: tunggu 500 ms sebelum tiap cek; reset tiap 10 cek sepi atau saat level naik > dark+5.
+- Sensor gen2: cek beruntun; bila baca baris gagal, sensor di-power off/on.
+- Koreksi HDR hanya bila sensor melapor mode HDR (dulu selalu).
+
+Kalibrasi: dicari di `<data>/calibration`, `calibration13` di samping exe, di `C:\`, dan di tiap folder Program Files; disalin ke `<data>/calibration`. Ada tombol "Pilih Folder Kalibrasi" bila tidak ketemu.
+
+Image Preference (`src/postprocess.rs`, rantai FUN_004f3ee0): normalisasi, MultScaleWLN, CLAHE, adaptive contrast, gamma, median. Smart Contrast 1..5, bawaan 3.
+
+Asumsi yang belum dipastikan:
+- Filter dijalankan pada polaritas radiografi (udara gelap); polaritas asli di tahap ini belum dipastikan.
+- Urutan nama preference (Endodontic=0, Periodontic=1, Restorative=2) dari urutan ID teksnya.
+- Padding tepi box filter memakai cermin (reflect-101).
+- NanoPix-E dianggap tipe sensor di luar 0/2/3 (tipe itu memakai sudut chamfer NanoPix 1/1.5/2).
+
+Frame mentah terakhir disimpan di `<data>/last_frame.raw` (16-bit big-endian) untuk dikirim bersama `sensor.log` bila gambar aneh.
+
+## 0.8.0 (tambahan): indikator paparan
+
+Dipetakan statis dari NanoPix.exe FUN_0059b490: rata-rata piksel <= 200 "Under exposed", 201..15000 "Optimal", 15001..20000 "Over exposed", di atas itu "Extremely over exposed" (tidak tercapai pada data 14-bit). `usb_sensor::Dose`, ditampilkan di bawah tombol Capture berikut gigi dan nilainya, dan dicatat di sensor.log. Hilang saat ganti pasien atau aplikasi ditutup.
+
+Belum dipastikan: citra tahap mana yang dirata-rata aslinya (FUN_00521c10 membaca nilai dari ImageParameterAccessor). LumoDent memakai rata-rata frame setelah koreksi kalibrasi, sebelum dibalik dan difilter. Cocokkan dengan NanoPix asli lewat paparan yang sama.

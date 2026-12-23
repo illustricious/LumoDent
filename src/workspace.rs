@@ -192,13 +192,24 @@ impl Workspace {
         }
     }
 
-    /// Stores a captured radiograph for the patient, like an imported PNG.
-    pub fn save_capture(&self, patient: &Patient, image: &Image) -> Result<Study, String> {
+    /// Stores a captured radiograph for the patient, like an imported PNG,
+    /// described by the tooth it shows when one was picked.
+    pub fn save_capture(&self, patient: &Patient, image: &Image, tooth: Option<&str>) -> Result<Study, String> {
         let tmp = self.data.join(format!("capture-{}.png", nanos()));
         image.save_png(&tmp)?;
         let study = self.import_image(patient, &tmp);
         let _ = std::fs::remove_file(&tmp);
-        study
+        let mut study = study?;
+        if let Some(tooth) = tooth {
+            self.name_tooth(&mut study, tooth)?;
+        }
+        Ok(study)
+    }
+
+    /// Records which tooth (or bitewing position) a study shows.
+    pub fn name_tooth(&self, study: &mut Study, tooth: &str) -> Result<(), String> {
+        study.description = format!("Tooth {tooth}");
+        self.store.update_study(study.pk, &study.image_name, &study.image_type, &study.description)
     }
 
     pub fn load_image(&self, study: &Study) -> Result<Image, String> {
